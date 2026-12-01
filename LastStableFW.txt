@@ -1,0 +1,413 @@
+cat << 'EOF' > fix_stable_paint.sh
+#!/bin/bash
+set -e
+
+cat << 'ASSTEXT' > startup.s
+.global _start
+.code 32
+_start:
+    ldr sp, =0x01F00000
+    b   main_app
+ASSTEXT
+
+cat << 'CTEXT' > paint_stable.c
+#include <stdint.h>
+
+#define SCREEN_W     480
+#define SCREEN_H     272
+#define LCDUPBASE    0x10120010
+#define FB_START     0x01F80800
+
+#define C_BLACK      0x0000
+#define C_WHITE      0xFFFF
+#define C_RED        0xF800
+#define C_GREEN      0x07E0
+#define C_BLUE       0x001F
+#define C_YELLOW     0xFFE0
+#define C_CYAN       0x07FF
+
+#define PIN_PENIRQ   21
+#define I2C1_BASE    0x101F8000
+
+#define I2C_CR(b)    (*(volatile uint32_t *)((b) + 0x00))
+#define I2C_MCR(b)   (*(volatile uint32_t *)((b) + 0x0C))
+#define I2C_TFR(b)   (*(volatile uint32_t *)((b) + 0x10))
+#define I2C_RFR(b)   (*(volatile uint32_t *)((b) + 0x18))
+#define I2C_SR(b)    (*(volatile uint32_t *)((b) + 0x30))
+#define I2C_ICR(b)   (*(volatile uint32_t *)((b) + 0x38))
+
+static uint16_t get_glyph(uint8_t d) {
+    switch (d & 0xF) {
+        case 0x0: return 0x7B6F; case 0x1: return 0x2492;
+        case 0x2: return 0x73E7; case 0x3: return 0x73CF;
+        case 0x4: return 0x5BC9; case 0x5: return 0x79CF;
+        case 0x6: return 0x79EF; case 0x7: return 0x7249;
+        case 0x8: return 0x7BEF; case 0x9: return 0x7BCF;
+        case 0xA: return 0x2BED; case 0xB: return 0x7BEB;
+        case 0xC: return 0x7247; case 0xD: return 0x6B6E;
+        case 0xE: return 0x79E7; default:  return 0x79E4;
+    }
+}
+
+static int div_s32(int a, int b) {
+    if (b == 0) return 0;
+    int neg = 0;
+    if (a < 0) { a = -a; neg = !neg; }
+    if (b < 0) { b = -b; neg = !neg; }
+    int q = 0;
+    for (int i = 30; i >= 0; i--) {
+        if ((a >> i) >= b) {
+            a -= (b << i);
+            q |= (1 << i);
+        }
+    }
+    return neg ? -q : q;
+}
+
+static int iabs(int v) { return (v < 0) ? -v : v; }
+
+static void sort3(uint16_t *arr) {
+    if (arr[0] > arr[1]) { uint16_t t = arr[0]; arr[0] = arr[1]; arr[1] = t; }
+    if (arr[1] > arr[2]) { uint16_t t = arr[1]; arr[1] = arr[2]; arr[2] = t; }
+    if (arr[0] > arr[1]) { uint16_t t = arr[0]; arr[0] = arr[1]; arr[1] = t; }
+}
+
+void draw_rect(int x1, int y1, int x2, int y2, uint16_t color) {
+    volatile uint16_t *fb = (volatile uint16_t *)FB_START;
+    for (int y = y1; y <= y2; y++) {
+        for (int x = x1; x <= x2; x++) {
+            if (x >= 0 && x < SCREEN_W && y >= 0 && y < SCREEN_H) {
+                fb[y * SCREEN_W + x] = color;
+            }
+        }
+    }
+}
+
+void draw_hex_digit(int x, int y, uint8_t val, uint16_t fg, uint16_t bg) {
+    uint16_t g = get_glyph(val);
+    volatile uint16_t *fb = (volatile uint16_t *)FB_START;
+    for (int row = 0; row < 5; row++) {
+        for (int col = 0; col < 3; col++) {
+            int bit = (4 - row) * 3 + (2 - col);
+            uint16_t c = (g & (1 << bit)) ? fg : bg;
+            int px = x + col * 2;
+            int py = y + row * 2;
+            for (int sy = 0; sy < 2; sy++)
+                for (int sx = 0; sx < 2; sx++)
+                    fb[(py + sy) * SCREEN_W + (px + sx)] = c;
+        }
+    }
+}
+
+void draw_hex16(int x, int y, uint16_t val, uint16_t fg, uint16_t bg) {
+    draw_hex_digit(x + 0,  y, (val >> 12) & 0xF, fg, bg);
+    draw_hex_digit(x + 8,  y, (val >> 8)  & 0xF, fg, bg);
+    draw_hex_digit(x + 16, y, (val >> 4)  & 0xF, fg, bg);
+    draw_hex_digit(x + 24, y, (val >> 0)  & 0xF, fg, bg);
+}
+
+void draw_brush(int cx, int cy, uint16_t color) {
+    draw_rect(cx - 2, cy - 2, cx + 2, cy + 2, color);
+}
+
+void draw_line(int x0, int y0, int x1, int y1, uint16_t color) {
+    int dx = iabs(x1 - x0);
+    int sx = (x0 < x1) ? 1 : -1;
+    int dy = -iabs(y1 - y0);
+    int sy = (y0 < y1) ? 1 : -1;
+    int err = dx + dy;
+    while (1) {
+        draw_brush(x0, y0, color);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+int i2c_write_safe(uint8_t addr, const uint8_t *buf, int len) {
+    I2C_ICR(I2C1_BASE) = 0xFFFFFFFF;
+    I2C_MCR(I2C1_BASE) = ((uint32_t)len << 15) | ((uint32_t)addr << 1) | 0x5000;
+    for (int i = 0; i < len; i++) {
+        int t = 15000;
+        uint32_t sr;
+        do {
+            sr = I2C_SR(I2C1_BASE);
+            if (sr & 0x03170008) return -1;
+            if (--t == 0) return -2;
+        } while (sr & 0x04);
+        I2C_TFR(I2C1_BASE) = buf[i];
+    }
+    int t = 15000;
+    while (1) {
+        uint32_t sr = I2C_SR(I2C1_BASE);
+        if (sr & 0x03170008) return -3;
+        if (sr & 0x80000) break;
+        if (--t == 0) return -4;
+    }
+    I2C_ICR(I2C1_BASE) = 0x80000;
+    return 0;
+}
+
+int i2c_read_safe(uint8_t addr, uint8_t *buf, int len) {
+    I2C_ICR(I2C1_BASE) = 0xFFFFFFFF;
+    I2C_MCR(I2C1_BASE) = ((uint32_t)len << 15) | ((uint32_t)addr << 1) | 0x5001;
+    for (int i = 0; i < len; i++) {
+        int t = 15000;
+        uint32_t sr;
+        do {
+            sr = I2C_SR(I2C1_BASE);
+            if (sr & 0x03170008) return -5;
+            if (--t == 0) return -6;
+        } while (sr & 0x10);
+        buf[i] = (uint8_t)I2C_RFR(I2C1_BASE);
+    }
+    int t = 15000;
+    while (1) {
+        uint32_t sr = I2C_SR(I2C1_BASE);
+        if (sr & 0x03170008) return -7;
+        if (sr & 0x80000) break;
+        if (--t == 0) return -8;
+    }
+    I2C_ICR(I2C1_BASE) = 0x80000;
+    return 0;
+}
+
+int read_chip_adc(uint8_t mux_ch, uint16_t *out) {
+    uint8_t b[2];
+    b[0] = 8; b[1] = mux_ch;
+    if (i2c_write_safe(0x48, b, 2) < 0) return -1;
+
+    b[0] = 7; b[1] = 0x0E | 0xC0;
+    if (i2c_write_safe(0x48, b, 2) < 0) return -2;
+
+    for (int tries = 0; tries < 100; tries++) {
+        b[0] = 7;
+        if (i2c_write_safe(0x48, b, 1) < 0) return -3;
+        if (i2c_read_safe(0x48, b, 1) < 0) return -4;
+        if (b[0] & 0x20) break;
+    }
+
+    b[0] = 10;
+    if (i2c_write_safe(0x48, b, 1) < 0) return -5;
+    if (i2c_read_safe(0x48, b, 1) < 0) return -6;
+    uint8_t msb = b[0];
+
+    b[0] = 9;
+    if (i2c_write_safe(0x48, b, 1) < 0) return -7;
+    if (i2c_read_safe(0x48, b, 1) < 0) return -8;
+    uint8_t lsb = b[0];
+
+    b[0] = 7; b[1] = 0;
+    i2c_write_safe(0x48, b, 2);
+
+    *out = ((uint16_t)msb << 8) | lsb;
+    return 0;
+}
+
+static inline int is_pen_down(void) {
+    return ((*(volatile uint32_t *)0x101E4000 >> PIN_PENIRQ) & 1) == 0;
+}
+
+int read_touch_clean(int *ox, int *oy, int *oz, int *spread_out) {
+    uint16_t xs[3], ys[3], rz = 0;
+    for (int i = 0; i < 3; i++) {
+        if (read_chip_adc(0, &xs[i]) < 0) return 0;
+        if (read_chip_adc(1, &ys[i]) < 0) return 0;
+    }
+    if (read_chip_adc(2, &rz) < 0) return 0;
+
+    uint8_t rst[2] = {8, 5};
+    i2c_write_safe(0x48, rst, 2);
+
+    if (!is_pen_down()) {
+        uint8_t r2 = 2;
+        i2c_write_safe(0x48, &r2, 1);
+        i2c_read_safe(0x48, &r2, 1);
+        return 0;
+    }
+
+    sort3(xs);
+    sort3(ys);
+
+    int spread_x = (int)xs[2] - (int)xs[0];
+    int spread_y = (int)ys[2] - (int)ys[0];
+    *spread_out = (spread_x > spread_y) ? spread_x : spread_y;
+
+    *ox = xs[1];
+    *oy = ys[1];
+    *oz = rz;
+
+    if (rz < 8 || spread_x > 25 || spread_y > 25) return 0;
+    return (*ox > 15 && *oy > 15 && *ox < 4080 && *oy < 4080);
+}
+
+void draw_canvas(void) {
+    draw_rect(0, 0, SCREEN_W - 1, SCREEN_H - 1, C_YELLOW);
+    draw_rect(0, 0, 195, 16, C_BLACK);
+    draw_rect(450, 0, SCREEN_W - 1, 25, C_RED);
+    draw_rect(460, 11, 470, 13, C_WHITE);
+}
+
+void main_app(void) {
+    *(volatile uint32_t *)LCDUPBASE = FB_START;
+
+    *(volatile uint32_t *)(0x101E4000 + 0x18) = (1 << PIN_PENIRQ);
+    *(volatile uint32_t *)(0x101E4000 + 0x20) &= ~(1 << PIN_PENIRQ);
+    *(volatile uint32_t *)(0x101E4000 + 0x24) &= ~(1 << PIN_PENIRQ);
+
+    draw_canvas();
+
+    int cal_init = 0;
+    int min_x = 0, max_x = 0;
+    int min_y = 0, max_y = 0;
+
+    int has_prev = 0;
+    int prev_x = 0, prev_y = 0;
+
+    while (1) {
+        if (is_pen_down()) {
+            for (volatile int d = 0; d < 4000; d++);
+
+            int rx = 0, ry = 0, rz = 0, spr = 0;
+            if (is_pen_down() && read_touch_clean(&rx, &ry, &rz, &spr)) {
+                if (rx > 1100 || ry > 1100) {
+                    rx >>= 2;
+                    ry >>= 2;
+                }
+
+                if (!cal_init) {
+                    min_x = rx - 60; max_x = rx + 60;
+                    min_y = ry - 60; max_y = ry + 60;
+                    cal_init = 1;
+                }
+
+                if (spr <= 10 && rz >= 12) {
+                    if (rx >= 20 && rx <= 1005) {
+                        if (rx < min_x) min_x = rx;
+                        if (rx > max_x) max_x = rx;
+                    }
+                    if (ry >= 20 && ry <= 1005) {
+                        if (ry < min_y) min_y = ry;
+                        if (ry > max_y) max_y = ry;
+                    }
+                }
+
+                draw_hex16(4,   3, (uint16_t)min_y, C_YELLOW, C_BLACK);
+                draw_hex16(42,  3, (uint16_t)max_y, C_CYAN,   C_BLACK);
+                draw_hex16(80,  3, (uint16_t)ry,    C_WHITE,  C_BLACK);
+                draw_hex16(118, 3, (uint16_t)rz,    C_GREEN,  C_BLACK);
+
+                int span_x = max_x - min_x;
+                int span_y = max_y - min_y;
+                if (span_x < 60) span_x = 60;
+                if (span_y < 60) span_y = 60;
+
+                int px = div_s32((rx - min_x) * (SCREEN_W - 1), span_x);
+                int py = div_s32((max_y - ry) * (SCREEN_H - 1), span_y);
+
+                draw_hex16(156, 3, (uint16_t)py, C_RED, C_BLACK);
+
+                if (px >= 445 && py <= 28) {
+                    draw_canvas();
+                    has_prev = 0;
+                } else {
+                    if (px < 0) px = 0; if (px >= SCREEN_W) px = SCREEN_W - 1;
+                    if (py < 0) py = 0; if (py >= SCREEN_H) py = SCREEN_H - 1;
+
+                    if (has_prev && iabs(px - prev_x) < 45 && iabs(py - prev_y) < 45) {
+                        draw_line(prev_x, prev_y, px, py, C_RED);
+                    } else {
+                        draw_brush(px, py, C_RED);
+                    }
+                    prev_x = px;
+                    prev_y = py;
+                    has_prev = 1;
+                }
+            }
+        } else {
+            has_prev = 0;
+        }
+
+        for (volatile int d = 0; d < 1500; d++);
+    }
+}
+CTEXT
+
+python3 - << 'PYEOF'
+import os, re, struct, subprocess, sys
+
+gcd_files = [f for f in os.listdir('.') if f.endswith('.gcd') and f != 'gupdate.gcd']
+if not gcd_files:
+    sys.exit(1)
+
+GCD_IN = gcd_files[0]
+FW_IN = "fw_all.bin"
+
+with open(FW_IN, "rb") as f:
+    fw_data = bytearray(f.read())
+
+patch_offset = (len(fw_data) - 0x4000) & ~3
+runtime_address = 0x00000000 + patch_offset
+
+subprocess.run([
+    "arm-none-eabi-gcc", "-mcpu=arm926ej-s", "-O2", "-nostdlib", "-fno-builtin",
+    "-Wl,-N", "-Ttext", hex(runtime_address), "startup.s", "paint_stable.c", "-o", "paint_st.elf"
+], check=True)
+subprocess.run(["arm-none-eabi-objcopy", "-O", "binary", "paint_st.elf", "paint_st.bin"], check=True)
+
+with open("paint_st.bin", "rb") as f:
+    patch_bytes = f.read()
+
+fw_data[patch_offset : patch_offset + len(patch_bytes)] = patch_bytes
+
+target_pc = patch_offset
+branch_offset = ((target_pc - 8) >> 2) & 0x00FFFFFF
+branch_instruction = 0xEA000000 | branch_offset
+struct.pack_into("<I", fw_data, 0, branch_instruction)
+
+with open(GCD_IN, "rb") as f:
+    orig_gcd = f.read()
+
+boot_bin = bytearray()
+offset = 8
+while offset + 4 <= len(orig_gcd):
+    rec_id, rec_len = struct.unpack("<HH", orig_gcd[offset:offset+4])
+    payload = orig_gcd[offset+4 : offset+4+rec_len]
+    if rec_id == 0x0008:
+        boot_bin.extend(payload)
+    offset += 4 + rec_len
+
+hwid = "0827"
+match = re.search(rb"006-B(\d{4})-\d{2}", orig_gcd)
+if match:
+    hwid = match.group(1).decode("ascii")
+
+rgn_out = bytearray()
+rgn_out.extend(b"KpGr")
+rgn_out.extend(struct.pack("<H", 100))
+d_data = struct.pack("<H", 100)
+rgn_out.extend(struct.pack("<IB", len(d_data), ord("D")) + d_data)
+a_data = struct.pack("<H", 780) + b"sqa\x00" + b"Oct 1 2008\x00" + b"11:26:12\x00"
+rgn_out.extend(struct.pack("<IB", len(a_data), ord("A")) + a_data)
+
+def add_region(reg_id, data_b):
+    payload = struct.pack("<HII", reg_id, 0, len(data_b)) + bytes(data_b)
+    rgn_out.extend(struct.pack("<IB", len(payload), ord("R")))
+    rgn_out.extend(payload)
+
+if len(boot_bin) > 0:
+    add_region(12, boot_bin)
+
+add_region(14, fw_data)
+
+OUTPUT_RGN = f"{hwid}01000780.rgn"
+with open(OUTPUT_RGN, "wb") as f:
+    f.write(rgn_out)
+
+print(f"[+] СТАБИЛЬНЫЙ ПЕЙНТ СОБРАН: {OUTPUT_RGN}")
+PYEOF
+EOF
+
+chmod +x fix_stable_paint.sh
+./fix_stable_paint.sh

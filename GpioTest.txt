@@ -1,0 +1,196 @@
+cat << 'EOF' > make_gpio_grid.sh
+#!/bin/bash
+set -e
+
+cat << 'ASSTEXT' > startup.s
+.global _start
+.code 32
+_start:
+    ldr sp, =0x01F00000
+    b   main_app
+ASSTEXT
+
+cat << 'CTEXT' > gpio_grid.c
+#include <stdint.h>
+
+#define SCREEN_W     480
+#define SCREEN_H     272
+#define LCDUPBASE    0x10120010
+#define FB_START     0x01F80800
+
+#define C_BLACK      0x0000
+#define C_WHITE      0xFFFF
+#define C_RED        0xF800
+#define C_GREEN      0x07E0
+#define C_BLUE       0x001F
+#define C_YELLOW     0xFFE0
+#define C_CYAN       0x07FF
+#define C_GRAY       0x4208
+
+static inline uint32_t read_bank(int bank) {
+    return *(volatile uint32_t *)(0x101E4000 + bank * 0x1000);
+}
+
+void draw_rect(int x1, int y1, int x2, int y2, uint16_t color) {
+    volatile uint16_t *fb = (volatile uint16_t *)FB_START;
+    for (int y = y1; y <= y2; y++) {
+        for (int x = x1; x <= x2; x++) {
+            if (x >= 0 && x < SCREEN_W && y >= 0 && y < SCREEN_H) {
+                fb[y * SCREEN_W + x] = color;
+            }
+        }
+    }
+}
+
+void main_app(void) {
+    *(volatile uint32_t *)LCDUPBASE = FB_START;
+
+    // 1. Чёрный фон
+    draw_rect(0, 0, SCREEN_W - 1, SCREEN_H - 1, C_BLACK);
+
+    // 2. Показываем аппаратный bit 5 (0x40000000 & 0x20) в самом верху
+    uint32_t hw_cfg = *(volatile uint32_t *)0x40000000;
+    uint16_t bit5_col = (hw_cfg & 0x20) ? C_GREEN : C_BLUE;
+    draw_rect(0, 0, SCREEN_W - 1, 12, bit5_col);
+
+    // Разделитель на Y=102 и белые метки каждые 8 бит (0, 8, 16, 24)
+    draw_rect(0, 102, SCREEN_W - 1, 103, C_WHITE);
+    for (int b = 0; b < 32; b += 8) {
+        int rx = 16 + b * 14;
+        draw_rect(rx, 18, rx + 2, 20, C_WHITE);
+        draw_rect(rx, 107, rx + 2, 109, C_WHITE);
+    }
+
+    // Небольшая пауза, чтобы сигналы устаканились после старта
+    for (volatile int d = 0; d < 500000; d++);
+
+    // Снимаем эталонный снимок всех 4 банков
+    uint32_t base_state[4];
+    uint32_t latched_down[4] = {0, 0, 0, 0};
+    uint32_t latched_up[4]   = {0, 0, 0, 0};
+
+    for (int bk = 0; bk < 4; bk++) {
+        base_state[bk] = read_bank(bk);
+        // Рисуем начальную серую сетку внизу
+        int y_bot = 114 + bk * 34;
+        for (int bit = 0; bit < 32; bit++) {
+            int x = 16 + bit * 14;
+            draw_rect(x, y_bot, x + 10, y_bot + 24, C_GRAY);
+        }
+    }
+
+    while (1) {
+        for (int bk = 0; bk < 4; bk++) {
+            uint32_t cur = read_bank(bk);
+            uint32_t prev = base_state[bk];
+
+            // Верхняя сетка: текущее состояние в реальном времени
+            int y_top = 24 + bk * 18;
+            // Нижняя сетка: защёлка любых изменений
+            int y_bot = 114 + bk * 34;
+
+            for (int bit = 0; bit < 32; bit++) {
+                int x = 16 + bit * 14;
+                uint32_t mask = (1u << bit);
+                int is_high = (cur & mask) != 0;
+                int was_high = (prev & mask) != 0;
+
+                // Рисуем живой уровень (Зеленый=1, Красный=0)
+                draw_rect(x, y_top, x + 10, y_top + 11, is_high ? C_GREEN : C_RED);
+
+                // Если пин изменился относительно старта — защёлкиваем навсегда!
+                if (is_high != was_high) {
+                    if (!is_high) {
+                        latched_down[bk] |= mask; // Упал 1 -> 0
+                    } else {
+                        latched_up[bk] |= mask;   // Вырос 0 -> 1
+                    }
+                }
+
+                if (latched_down[bk] & mask) {
+                    draw_rect(x, y_bot, x + 10, y_bot + 24, C_CYAN);
+                } else if (latched_up[bk] & mask) {
+                    draw_rect(x, y_bot, x + 10, y_bot + 24, C_YELLOW);
+                }
+            }
+        }
+    }
+}
+CTEXT
+
+python3 - << 'PYEOF'
+import os, re, struct, subprocess, sys
+
+gcd_files = [f for f in os.listdir('.') if f.endswith('.gcd') and f != 'gupdate.gcd']
+GCD_IN = gcd_files[0]
+FW_IN = "fw_all.bin"
+
+with open(FW_IN, "rb") as f:
+    fw_data = bytearray(f.read())
+
+patch_offset = (len(fw_data) - 0x4000) & ~3
+runtime_address = 0x00000000 + patch_offset
+
+subprocess.run([
+    "arm-none-eabi-gcc", "-mcpu=arm926ej-s", "-O2", "-nostdlib", "-fno-builtin",
+    "-Wl,-N", "-Ttext", hex(runtime_address), "startup.s", "gpio_grid.c", "-o", "grid.elf"
+], check=True)
+subprocess.run(["arm-none-eabi-objcopy", "-O", "binary", "grid.elf", "grid.bin"], check=True)
+
+with open("grid.bin", "rb") as f:
+    patch_bytes = f.read()
+
+fw_data[patch_offset : patch_offset + len(patch_bytes)] = patch_bytes
+
+target_pc = patch_offset
+branch_offset = ((target_pc - 8) >> 2) & 0x00FFFFFF
+branch_instruction = 0xEA000000 | branch_offset
+struct.pack_into("<I", fw_data, 0, branch_instruction)
+
+with open(GCD_IN, "rb") as f:
+    orig_gcd = f.read()
+
+boot_bin = bytearray()
+offset = 8
+while offset + 4 <= len(orig_gcd):
+    rec_id, rec_len = struct.unpack("<HH", orig_gcd[offset:offset+4])
+    payload = orig_gcd[offset+4 : offset+4+rec_len]
+    if rec_id == 0x0008:
+        boot_bin.extend(payload)
+    offset += 4 + rec_len
+
+hwid = "0827"
+match = re.search(rb"006-B(\d{4})-\d{2}", orig_gcd)
+if match:
+    hwid = match.group(1).decode("ascii")
+
+rgn_out = bytearray()
+rgn_out.extend(b"KpGr")
+rgn_out.extend(struct.pack("<H", 100))
+
+d_data = struct.pack("<H", 100)
+rgn_out.extend(struct.pack("<IB", len(d_data), ord("D")) + d_data)
+
+a_data = struct.pack("<H", 780) + b"sqa\x00" + b"Oct 1 2008\x00" + b"11:26:12\x00"
+rgn_out.extend(struct.pack("<IB", len(a_data), ord("A")) + a_data)
+
+def add_region(reg_id, data_b):
+    payload = struct.pack("<HII", reg_id, 0, len(data_b)) + bytes(data_b)
+    rgn_out.extend(struct.pack("<IB", len(payload), ord("R")))
+    rgn_out.extend(payload)
+
+if len(boot_bin) > 0:
+    add_region(12, boot_bin)
+
+add_region(14, fw_data)
+
+OUTPUT_RGN = f"{hwid}01000780.rgn"
+with open(OUTPUT_RGN, "wb") as f:
+    f.write(rgn_out)
+
+print(f"[+] Собрано: {OUTPUT_RGN} ({len(rgn_out)} байт)")
+PYEOF
+EOF
+
+chmod +x make_gpio_grid.sh
+./make_gpio_grid.sh
