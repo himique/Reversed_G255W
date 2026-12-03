@@ -11,16 +11,6 @@ Reverse-engineering the locked proprietary architecture of the Garmin nüvi 255W
 
 ---
 
-## Project Highlights & Current Status
-
-- [x] Zero-Brick In-Memory Injection: Injected custom payload safely into volatile SDRAM without overwriting the factory pre-bootloader or damaging internal eMMC/NAND storage.
-- [x] Bare-Metal Graphics Engine: Custom 16-bit RGB565 rendering pipeline (Bresenham line drawing, glyph rasterization, UI canvas).
-- [x] Touchscreen Digitizer Driver: Custom bit-exact I2C bitstream driver for the onboard ADC digitizer with noise filtering (median-of-3 sorting, jitter thresholding).
-- [x] Mainline Device Tree Specification: Wrote complete, Linux-compliant Device Tree matching all recovered MMIO base addresses and IRQ lines.
-- [ ] Mainline Linux Bootstrapping: In-flight integration using Buildroot (Musl + BusyBox + Kdrive Xfbdev + Fixed-Point TinyGL).
-
----
-
 ## Hardware Architecture & Memory Map
 
 Extracted directly through Ghidra disassembly and validated on physical hardware:
