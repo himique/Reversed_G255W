@@ -1,7 +1,8 @@
-
 # Reversed Garmin nüvi 255W: Hardware Bring-Up & Custom Firmware
 
-
+<p align="center">
+  <img src="toolbar.png" alt="Garmin UI Assets / Bringup Preview" width="480">
+</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/SoC-ST%20Cartesio%20(STA2062)-blue.svg" alt="SoC">
@@ -44,52 +45,40 @@ Extracted directly through Ghidra disassembly and validated on physical hardware
 ## 🛠️ How It Works (The Safe Injection Pipeline)
 
 Instead of risky eMMC flashing, the automated pipeline in `fix_stable_paint.sh` performs non-destructive code injection:
-+------------------+ +--------------------+ +--------------------+
-| startup.s (ASM) | ---> | paint_stable.c (C) | ---> | arm-none-eabi-gcc |
-| Setup Stack SP | | Custom App & Driver| | Target: ARM926 |
-+------------------+ +--------------------+ +--------------------+
-|
-v
-+------------------+ +--------------------+ +--------------------+
-| Physical Garmin | <--- | Generated .rgn | <--- | Python Injector |
-| Flashed via USB | | (KpGr Container) | | Branch Patch Hook |
-+------------------+ +--------------------+ +--------------------+
-Code
-1. **Bootstrap (`startup.s`):** Sets up the stack pointer at `0x01F00000` and branches cleanly to `main_app`.
-2. **Hardware Direct Access (`paint_stable.c`):** 
-   * Directly sets `LCDUPBASE` (`0x10120010`) to point to the dedicated video frame buffer.
-   * Configures GPIO 21 for pin change detection.
-   * Implements software 32-bit division (`div_s32`) since ARM926EJ-S lacks hardware divide instructions.
-   * Queries the digitizer over I2C using multi-sample averaging to eliminate resistive screen jitter.
-3. **Packaging (`fix_stable_paint.sh`):**
-   * Uses an inline Python orchestrator to patch the vector table / entry jump directly in `fw_all.bin`.
-   * Packages boot descriptors (Region 12) and system payload (Region 14) into a compliant `.rgn` container.
 
----
+```mermaid
+flowchart LR
+    A["startup.s (ASM)<br/>Stack Setup"] --> B["paint_stable.c (C)<br/>Custom App & Driver"]
+    B --> C["arm-none-eabi-gcc<br/>Target: ARM926"]
+    C --> D["Python Injector<br/>Branch Patch Hook"]
+    D --> E["Generated .rgn<br/>(KpGr Container)"]
+    E --> F["Physical Garmin<br/>(Flashed via USB)"]
 
-## 🐧 Path to Linux Bring-Up
-
-With core MMIO blocks verified, the next phase bridges this hardware to **Mainline Linux**:
-
-* **Device Tree (`garmin-nuvi255w.dts`):** Includes bindings for `arm,pl111` (Display), `st,nomadik-i2c`, and `ti,tsc2007` (Touch).
-* **Minimal RootFS (Buildroot):** Target footprint < 8 MB packaged as an `initramfs` loaded entirely in RAM.
-* **Display Server & 3D:** Lightweight **Kdrive (`Xfbdev`)** alongside a software-only **Fixed-Point TinyGL** engine optimized for integer-only ARM cores (bypassing heavy Soft-Float overhead).
-
----
-
-## ⚡ Quick Start
-
-### Build Prerequisites
-```bash
+Bootstrap (startup.s): Sets up the stack pointer at 0x01F00000 and branches cleanly to main_app.
+Hardware Direct Access (paint_stable.c):
+Directly sets LCDUPBASE (0x10120010) to point to the dedicated video frame buffer.
+Configures GPIO 21 for pin change detection.
+Implements software 32-bit division (div_s32) since ARM926EJ-S lacks hardware divide instructions.
+Queries the digitizer over I2C using multi-sample averaging to eliminate resistive screen jitter.
+Packaging (fix_stable_paint.sh):
+Uses an inline Python orchestrator to patch the vector table / entry jump directly in fw_all.bin.
+Packages boot descriptors (Region 12) and system payload (Region 14) into a compliant .rgn container.
+🐧 Path to Linux Bring-Up
+With core MMIO blocks verified, the next phase bridges this hardware to Mainline Linux:
+Device Tree (garmin-nuvi255w.dts): Includes bindings for arm,pl111 (Display), st,nomadik-i2c, and ti,tsc2007 (Touch).
+Minimal RootFS (Buildroot): Target footprint < 8 MB packaged as an initramfs loaded entirely in RAM.
+Display Server & 3D: Lightweight Kdrive (Xfbdev) alongside a software-only Fixed-Point TinyGL engine optimized for integer-only ARM cores (bypassing heavy Soft-Float overhead).
+⚡ Quick Start
+Build Prerequisites
 sudo apt-get update
 sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi python3
+
 Compile and Flash
 Ensure fw_all.bin and the base .gcd file are present in the project root.
 Run the automated patch toolchain:
-Bash
 chmod +x fix_stable_paint.sh
 ./fix_stable_paint.sh
-Put Garmin nüvi 255W into Preboot Mode:
+Put the Garmin nüvi 255W into Preboot Mode:
 Hold your finger firmly on the upper-left corner of the touch panel.
 Insert the Mini-USB cable connected to your workstation.
 Upload the generated <HWID>01000780.rgn using your flasher or Garmin Updater.
