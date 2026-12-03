@@ -1,10 +1,6 @@
 # Reversed Garmin nüvi 255W: Hardware Bring-Up & Custom Firmware
 
 <p align="center">
-  <img src="toolbar.png" alt="Garmin UI Assets / Bringup Preview" width="480">
-</p>
-
-<p align="center">
   <img src="https://img.shields.io/badge/SoC-ST%20Cartesio%20(STA2062)-blue.svg" alt="SoC">
   <img src="https://img.shields.io/badge/Core-ARM926EJ--S-orange.svg" alt="CPU Core">
   <img src="https://img.shields.io/badge/Level-Bare--Metal%20%2F%20Mainline%20DTS-brightgreen.svg" alt="Stage">
