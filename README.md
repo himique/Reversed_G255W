@@ -54,10 +54,33 @@ Instead of risking a brick by overwriting the primary pre-bootloader in eMMC/NAN
 
 ## 📂 Repository Contents
 
-```text
+
 .
 ├── fix_stable_paint.sh       # Automated build & packaging script
 ├── garmin-nuvi255w.dts       # Linux Device Tree Source for STA2062 bringup
 ├── paint_stable.c            # Bare-metal canvas, I2C driver & touch engine
 ├── startup.s                 # Assembly runtime bootstrap
 └── README.md                 # Project documentation
+🐧 Linux Kernel & Device Tree Bring-up
+With peripheral registers confirmed, this project targets modern mainline Linux via a custom Device Tree (garmin-nuvi255w.dts).
+Key DTS Components:
+FrameBuffer Console (clcd@10120000): Uses standard arm,pl111 driver with 9 MHz pixel clock.
+Touchscreen (touchscreen@48): Uses mainline ti,tsc2007 driver bound to gpio0 21 falling-edge interrupt.
+Storage / Rootfs: Loaded via embedded initramfs (BusyBox + Musl libc) to avoid touching internal storage partitions during early bringup.
+Graphics Stack: TinyX / Kdrive (Xfbdev) paired with integer fixed-point TinyGL to achieve fast 3D graphics without a GPU or hardware FPU.
+🚀 Building & Flashing
+Prerequisites
+arm-none-eabi-gcc toolchain
+Python 3
+Linux host (or WSL2)
+Quick Start
+Place factory ROM dump (fw_all.bin) and base GCD file in project root.
+Run the build script:
+Bash
+chmod +x fix_stable_paint.sh
+./fix_stable_paint.sh
+Boot the Garmin nüvi 255W into Preboot Mode (hold top-left/center touch while inserting Mini-USB).
+Flash the generated .rgn file using custom script or Garmin Updater.
+🛡️ License
+This project is licensed under the MIT License. See LICENSE for details.
+Disclaimer: Garmin and nüvi are registered trademarks of Garmin Ltd. This project is for reverse engineering and educational purposes only.
